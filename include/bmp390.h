@@ -1,0 +1,178 @@
+/*******************************************************************************
+ * @file   bmp390.h
+ * @brief  Driver for the Bosch BMP390 barometric pressure and temperature sensor, on I2C or SPI.
+ *
+ * The library reads the pressure, in pascals, and the temperature, in degrees Celsius, in forced mode: each call to
+ * bmp390_read() starts one conversion, waits for it and returns both values, compensated with the factory calibration
+ * that the library reads from the chip at init. The oversampling of each quantity is configurable. The normal mode,
+ * the output filter, the FIFO and the interrupt pin are not used. The library has no platform code: the bus transfer
+ * function and the delay come from the caller, through bmp390_interfaces_t.
+ *
+ * @note   Datasheet: Bosch Sensortec, BMP390 Datasheet, BST-BMP390-DS002-07, revision 1.7 (March 2021), checked on
+ *         2026-11-27.
+ * @note   One instance per chip. No dynamic memory. C99 only. I2C and SPI are not validated on hardware yet.
+ *
+ * @author Fabiano Bozzi D'Acunti
+ * @copyright SPDX-License-Identifier: MIT
+ ******************************************************************************/
+
+#ifndef BMP390_H
+#define BMP390_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* *****************************************************************************
+ * Includes
+ ******************************************************************************/
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* *****************************************************************************
+ * Public Macros
+ ******************************************************************************/
+
+/** @brief Marks a function whose returned status must not be ignored (warning only on GCC and Clang). */
+#if defined(__GNUC__)
+#define BMP390_NODISCARD __attribute__((warn_unused_result))
+#else
+#define BMP390_NODISCARD
+#endif
+
+/** @brief Major version of the library; the version macros are equal to the repository tag. */
+#define BMP390_VERSION_MAJOR (0U)
+/** @brief Minor version of the library. */
+#define BMP390_VERSION_MINOR (1U)
+/** @brief Patch version of the library. */
+#define BMP390_VERSION_PATCH (0U)
+/** @brief Version of the library as text; no parentheses, so it can be joined to other strings. */
+#define BMP390_VERSION_STRING "0.1.0"
+
+/** @brief Value an injected bus function returns when every byte was transferred. */
+#define BMP390_BUS_OK (0)
+/** @brief Value an injected bus function returns for an invalid argument. */
+#define BMP390_BUS_ERR_ARG (1)
+/** @brief Value an injected bus function returns when the chip did not answer (NACK). */
+#define BMP390_BUS_ERR_NACK (2)
+/** @brief Value an injected bus function returns when the bus timed out or was busy. */
+#define BMP390_BUS_ERR_TIMEOUT (3)
+/** @brief Value an injected bus function returns for any other problem. */
+#define BMP390_BUS_ERR_OTHER (4)
+
+/** @brief First possible I2C address of the chip, 7 bits: the SDO pin to ground (datasheet 5.2). */
+#define BMP390_I2C_ADDR_LOW (0x76U)
+/** @brief Second possible I2C address, 7 bits: the SDO pin to the supply of the interface (datasheet 5.2). */
+#define BMP390_I2C_ADDR_HIGH (0x77U)
+/** @brief Fastest I2C clock the chip accepts, in Hz: high speed mode, 3.4 MHz (datasheet table 50). */
+#define BMP390_I2C_MAX_HZ (3400000U)
+
+/* *****************************************************************************
+ * Public Types
+ ******************************************************************************/
+
+/** @brief Result of a library operation. */
+typedef enum {
+    BMP390_OK = 0,        /**< Operation completed. */
+    BMP390_ERR_ARG,       /**< Null pointer or value out of range. */
+    BMP390_ERR_NOT_INIT,  /**< Instance not initialized. */
+    BMP390_ERR_NOT_FOUND, /**< The chip did not answer (NACK), or answered with a wrong identification. */
+    BMP390_ERR_BUS,       /**< Bus failure. */
+    BMP390_ERR_TIMEOUT,   /**< The reset or the measurement did not finish in the given time. */
+    BMP390_ERR_CRC        /**< Checksum of the data did not match; this chip sends none, so it never happens. */
+} bmp390_status_t;
+
+/**
+ * @brief Waits for the given time.
+ * @param[in] ms Time to wait, in ms; the function waits at least this long.
+ */
+typedef void (*bmp390_delay_ms_fn)(uint32_t ms);
+
+/**
+ * @brief One transaction with the chip on a bus that sends bytes and then reads bytes (I2C and SPI).
+ * @param[in]  context   Pointer given in bmp390_interfaces_t, passed back untouched.
+ * @param[in]  tx        Bytes to send (may be NULL when tx_length is 0).
+ * @param[in]  tx_length Number of bytes to send.
+ * @param[out] rx        Buffer for the bytes to read (may be NULL when rx_length is 0).
+ * @param[in]  rx_length Number of bytes to read.
+ * @return BMP390_BUS_OK only if every byte was transferred; otherwise a BMP390_BUS_ERR_* value.
+ * @note tx_length > 0 and rx_length == 0: write. tx_length == 0 and rx_length > 0: read. Both > 0: write, repeated
+ *       start (the bus is not released), read.
+ */
+typedef int (*bmp390_transfer_fn)(void *context, const uint8_t *tx, size_t tx_length, uint8_t *rx, size_t rx_length);
+
+/** @brief Everything the library needs from the platform. Provide exactly one bus member. */
+typedef struct {
+    bmp390_delay_ms_fn delay_ms;     /**< Waits for the given time; required. */
+    void *context;                   /**< Passed back, untouched, to the bus function; may be NULL. */
+    bmp390_transfer_fn i2c_transfer; /**< I2C transaction, or NULL when another bus is used. */
+} bmp390_interfaces_t;
+
+/** @brief One instance of the library, for one chip. Zero it where it is declared: bmp390_t dev = {0}; */
+typedef struct {
+    bmp390_interfaces_t interfaces; /**< Copy of the platform functions. */
+    bool initialized;               /**< True after a successful bmp390_init(); cleared by bmp390_deinit(). */
+    uint32_t chip_id;               /**< Identification read from the chip at init. */
+} bmp390_t;
+
+/** @brief Facts about the library and the state of one instance. */
+typedef struct {
+    /* Fixed: always filled. */
+    const char *library_name;    /**< Name of the library, for example "bmp390". */
+    const char *library_version; /**< Version of the library, equal to the repository tag. */
+    const char *chip_name;       /**< Name of the chip, for example "BMP390". */
+    /* Of the instance: valid only when initialized is true; zero otherwise. */
+    bool initialized; /**< True after a successful bmp390_init(). */
+    uint32_t chip_id; /**< Identification read from the chip at init, for example 0x60. */
+} bmp390_info_t;
+
+/* *****************************************************************************
+ * Public Functions
+ ******************************************************************************/
+
+/**
+ * @brief Initializes an instance and identifies the chip. It may be called again at any time (recovery).
+ * @param[out] dev        Instance to initialize. Must not be NULL.
+ * @param[in]  interfaces Platform functions; copied. Must not be NULL and must have every required member. It may
+ *                        point to the interfaces already stored in dev.
+ * @return BMP390_OK on success, BMP390_ERR_ARG for a null or incomplete argument, BMP390_ERR_NOT_FOUND when the
+ *         chip does not answer or is not the expected one, BMP390_ERR_BUS for a bus failure, BMP390_ERR_TIMEOUT when
+ *         the chip did not finish the reset.
+ * @note After a failure the instance stays not initialized. The init resets the chip, so every setting of the chip
+ *       goes back to its default.
+ */
+BMP390_NODISCARD bmp390_status_t bmp390_init(bmp390_t *dev, const bmp390_interfaces_t *interfaces);
+
+/**
+ * @brief Turns both sensors off, sets the sleep mode and marks the instance as not initialized.
+ * @param[in,out] dev Instance to release. Must not be NULL.
+ * @return BMP390_OK on success, BMP390_ERR_ARG for a null instance, or the status of the bus failure while resting
+ *         the chip.
+ * @note The instance is cleared even when the chip could not be put at rest. The bus is not closed.
+ */
+BMP390_NODISCARD bmp390_status_t bmp390_deinit(bmp390_t *dev);
+
+/**
+ * @brief Fills a structure with facts about the library and the state of the instance.
+ * @param[in]  dev  Instance; it does not need to be initialized. Must not be NULL.
+ * @param[out] info Receives the information. Must not be NULL.
+ * @return BMP390_OK or BMP390_ERR_ARG.
+ * @note The fixed part is always filled, so it works before bmp390_init() and after one that failed. The part of the
+ *       instance is valid only when info->initialized is true. The strings are constants that live as long as the
+ *       program. Nothing is printed: the caller prints.
+ */
+BMP390_NODISCARD bmp390_status_t bmp390_get_info(const bmp390_t *dev, bmp390_info_t *info);
+
+/**
+ * @brief Name of a status as text, for logs.
+ * @param[in] status Status to name.
+ * @return A constant string; never NULL.
+ */
+const char *bmp390_status_name(bmp390_status_t status);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BMP390_H */

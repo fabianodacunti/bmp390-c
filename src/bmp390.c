@@ -1,0 +1,295 @@
+/*******************************************************************************
+ * @file   bmp390.c
+ * @brief  Implementation of the bmp390 library.
+ *
+ * Implementation notes only: written from the datasheet BST-BMP390-DS002-07, revision 1.7 (March 2021). Only forced
+ * mode is used: one conversion per read, and the chip goes back to sleep by itself. The filter, the output data rate,
+ * the FIFO and the interrupt pin belong to the normal mode and are left alone. The compensation follows the reference
+ * implementation of the datasheet (sections 8.4 to 8.6) but in double precision. The datasheet gives no reset time,
+ * so the reset waits for the por_detected flag, which the chip sets when the reset is complete.
+ *
+ * @author Fabiano Bozzi D'Acunti
+ * @copyright SPDX-License-Identifier: MIT
+ ******************************************************************************/
+
+/* *****************************************************************************
+ * Includes
+ ******************************************************************************/
+#include "bmp390.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+/* *****************************************************************************
+ * Private Macros
+ ******************************************************************************/
+
+/** @brief Name of the library; no parentheses, so it can be joined to other strings. */
+#define BMP390_LIBRARY_NAME "bmp390"
+
+/** @brief Name of the chip; no parentheses, so it can be joined to other strings. */
+#define BMP390_CHIP_NAME "BMP390"
+
+/** @brief Register that holds the identification of the chip (CHIP_ID, datasheet 4.3.1). */
+#define BMP390_REG_ID (0x00U)
+
+/** @brief Value expected in BMP390_REG_ID. */
+#define BMP390_CHIP_ID (0x60U)
+
+/** @brief Register with the event flags, cleared when read (EVENT, datasheet 4.3.8). */
+#define BMP390_REG_EVENT (0x10U)
+
+/** @brief Bit of BMP390_REG_EVENT set after a power-on or a soft reset (por_detected). */
+#define BMP390_EVENT_POR (0x01U)
+
+/** @brief Register that enables the sensors and sets the mode (PWR_CTRL, datasheet 4.3.17). */
+#define BMP390_REG_CONTROL (0x1BU)
+
+/** @brief PWR_CTRL that turns both sensors off and sets sleep mode. */
+#define BMP390_CMD_SLEEP (0x00U)
+
+/** @brief Register that receives the commands (CMD, datasheet 4.3.23). */
+#define BMP390_REG_CMD (0x7EU)
+
+/** @brief Command that resets the chip; every user setting goes back to its default (softreset). */
+#define BMP390_CMD_SOFT_RESET (0xB6U)
+
+/** @brief Interval between two checks of the reset, in ms; the power-on time is 2 ms (datasheet, electrical). */
+#define BMP390_RESET_POLL_MS (2U)
+
+/** @brief Number of checks of the reset before giving up: 20 ms, ten times the power-on time. */
+#define BMP390_RESET_ATTEMPTS (10U)
+
+/* *****************************************************************************
+ * Private Functions
+ ******************************************************************************/
+
+/**
+ * @brief Tells whether the platform functions have every required member.
+ * @param[in] interfaces Functions to check; not NULL.
+ * @return true if the instance can be initialized with them.
+ */
+static bool interfaces_valid(const bmp390_interfaces_t *interfaces)
+{
+    uint32_t buses = 0U;
+
+    if (interfaces->i2c_transfer != NULL) {
+        ++buses;
+    }
+
+    /* Exactly one bus must be provided, plus the delay. */
+    return (interfaces->delay_ms != NULL) && (buses == 1U);
+}
+
+/**
+ * @brief Translates the code of a bus function into a status.
+ * @param[in] code Value returned by the bus function.
+ * @return BMP390_OK, BMP390_ERR_NOT_FOUND for a NACK (the chip did not answer) or BMP390_ERR_BUS.
+ */
+static bmp390_status_t bus_status(int code)
+{
+    if (code == BMP390_BUS_OK) {
+        return BMP390_OK;
+    }
+    if (code == BMP390_BUS_ERR_NACK) {
+        return BMP390_ERR_NOT_FOUND;
+    }
+    return BMP390_ERR_BUS;
+}
+
+/**
+ * @brief Writes bytes to the chip; the first byte is the register address.
+ * @param[in] dev    Instance with the interfaces already copied.
+ * @param[in] data   Register address followed by the bytes to write.
+ * @param[in] length Number of bytes in data, at least 1.
+ * @return BMP390_OK, BMP390_ERR_NOT_FOUND (NACK), BMP390_ERR_BUS, or BMP390_ERR_ARG for a frame that does not fit.
+ * @note The framing of each bus is hidden here, so the rest of the file does not know which bus is in use.
+ */
+static bmp390_status_t write_regs(const bmp390_t *dev, const uint8_t *data, size_t length)
+{
+    if (dev->interfaces.i2c_transfer != NULL) {
+        return bus_status(dev->interfaces.i2c_transfer(dev->interfaces.context, data, length, NULL, 0U));
+    }
+
+    return BMP390_ERR_ARG;
+}
+
+/**
+ * @brief Reads registers starting at the given address.
+ * @param[in]  dev    Instance with the interfaces already copied.
+ * @param[in]  reg    Address of the first register.
+ * @param[out] data   Receives the bytes read.
+ * @param[in]  length Number of bytes to read, at least 1.
+ * @return BMP390_OK, BMP390_ERR_NOT_FOUND (NACK), BMP390_ERR_BUS, or BMP390_ERR_ARG for a read that does not fit.
+ */
+static bmp390_status_t read_regs(const bmp390_t *dev, uint8_t reg, uint8_t *data, size_t length)
+{
+    if (dev->interfaces.i2c_transfer != NULL) {
+        /* One call writes the register address, repeats the start and reads. */
+        return bus_status(dev->interfaces.i2c_transfer(dev->interfaces.context, &reg, 1U, data, length));
+    }
+
+    return BMP390_ERR_ARG;
+}
+
+/**
+ * @brief Checks that the chip answers and is the expected one.
+ * @param[in,out] dev Instance with the interfaces already copied.
+ * @return BMP390_OK, BMP390_ERR_NOT_FOUND when the chip does not answer or is not the expected one, or BMP390_ERR_BUS.
+ */
+static bmp390_status_t check_chip(bmp390_t *dev)
+{
+    uint8_t id = 0U;
+    bmp390_status_t status = read_regs(dev, BMP390_REG_ID, &id, 1U);
+
+    /* A NACK arrives here as BMP390_ERR_NOT_FOUND: nobody answers at this address. */
+    if (status != BMP390_OK) {
+        return status;
+    }
+    if (id != BMP390_CHIP_ID) {
+        return BMP390_ERR_NOT_FOUND; /* Something answers, but it is not this chip. */
+    }
+
+    dev->chip_id = id;
+    return BMP390_OK;
+}
+
+/**
+ * @brief Brings the chip to a known state, whatever state it was in before.
+ * @param[in] dev Instance with the interfaces already copied.
+ * @return BMP390_OK, BMP390_ERR_NOT_FOUND (NACK), BMP390_ERR_BUS or BMP390_ERR_TIMEOUT when the reset did not finish.
+ * @note The flag that tells the reset is complete is cleared when read and is also set after power-on, so it is read
+ *       once before the reset to clear it: otherwise an old flag would look like a finished reset.
+ */
+static bmp390_status_t reset_chip(const bmp390_t *dev)
+{
+    uint8_t event = 0U;
+    bmp390_status_t status = read_regs(dev, BMP390_REG_EVENT, &event, 1U);
+
+    if (status != BMP390_OK) {
+        return status;
+    }
+
+    const uint8_t command[2] = {BMP390_REG_CMD, BMP390_CMD_SOFT_RESET};
+
+    status = write_regs(dev, command, sizeof(command));
+    if (status != BMP390_OK) {
+        return status;
+    }
+
+    /* The datasheet gives no reset time: wait for the flag, counting checks as the read does. */
+    for (uint32_t attempt = 0U; attempt < BMP390_RESET_ATTEMPTS; ++attempt) {
+        dev->interfaces.delay_ms(BMP390_RESET_POLL_MS);
+        status = read_regs(dev, BMP390_REG_EVENT, &event, 1U);
+        if (status != BMP390_OK) {
+            return status;
+        }
+        if ((event & BMP390_EVENT_POR) != 0U) {
+            return BMP390_OK;
+        }
+    }
+    return BMP390_ERR_TIMEOUT;
+}
+
+/**
+ * @brief Puts the chip at rest.
+ * @param[in] dev Initialized instance.
+ * @return BMP390_OK, BMP390_ERR_NOT_FOUND (NACK) or BMP390_ERR_BUS.
+ */
+static bmp390_status_t power_down(const bmp390_t *dev)
+{
+    const uint8_t command[2] = {BMP390_REG_CONTROL, BMP390_CMD_SLEEP};
+
+    /* Sleep mode with both sensors off: no measurement is left running. */
+    return write_regs(dev, command, sizeof(command));
+}
+
+/* *****************************************************************************
+ * Public Functions
+ ******************************************************************************/
+
+bmp390_status_t bmp390_init(bmp390_t *dev, const bmp390_interfaces_t *interfaces)
+{
+    if (dev == NULL || interfaces == NULL || !interfaces_valid(interfaces)) {
+        return BMP390_ERR_ARG;
+    }
+
+    /* Copy first: interfaces may point to the copy stored in dev, which the memset below would clear. */
+    const bmp390_interfaces_t copy = *interfaces;
+
+    /* Do not trust the previous content of the instance. */
+    memset(dev, 0, sizeof(*dev));
+    dev->interfaces = copy;
+
+    bmp390_status_t status = check_chip(dev);
+
+    if (status == BMP390_OK) {
+        status = reset_chip(dev);
+    }
+
+    if (status != BMP390_OK) {
+        return status; /* The instance stays not initialized; calling init again is the recovery. */
+    }
+
+    dev->initialized = true;
+    return BMP390_OK;
+}
+
+bmp390_status_t bmp390_deinit(bmp390_t *dev)
+{
+    if (dev == NULL) {
+        return BMP390_ERR_ARG;
+    }
+
+    bmp390_status_t status = BMP390_OK;
+
+    /* Only touch the chip if the instance was initialized; otherwise there is nothing to put at rest. */
+    if (dev->initialized) {
+        status = power_down(dev);
+    }
+
+    /* Clear the instance in any case, so it cannot be used by mistake after the deinit. */
+    memset(dev, 0, sizeof(*dev));
+    return status;
+}
+
+bmp390_status_t bmp390_get_info(const bmp390_t *dev, bmp390_info_t *info)
+{
+    if (dev == NULL || info == NULL) {
+        return BMP390_ERR_ARG;
+    }
+
+    /* The fixed part does not depend on the instance. */
+    info->library_name = BMP390_LIBRARY_NAME;
+    info->library_version = BMP390_VERSION_STRING;
+    info->chip_name = BMP390_CHIP_NAME;
+
+    /* The part of the instance is zero until the init succeeded, so a failed init shows "not initialized". */
+    info->initialized = dev->initialized;
+    info->chip_id = dev->initialized ? dev->chip_id : 0U;
+    return BMP390_OK;
+}
+
+const char *bmp390_status_name(bmp390_status_t status)
+{
+    switch (status) {
+    case BMP390_OK:
+        return "BMP390_OK";
+    case BMP390_ERR_ARG:
+        return "BMP390_ERR_ARG";
+    case BMP390_ERR_NOT_INIT:
+        return "BMP390_ERR_NOT_INIT";
+    case BMP390_ERR_NOT_FOUND:
+        return "BMP390_ERR_NOT_FOUND";
+    case BMP390_ERR_BUS:
+        return "BMP390_ERR_BUS";
+    case BMP390_ERR_TIMEOUT:
+        return "BMP390_ERR_TIMEOUT";
+    case BMP390_ERR_CRC:
+        return "BMP390_ERR_CRC";
+    default:
+        return "BMP390_UNKNOWN";
+    }
+}
