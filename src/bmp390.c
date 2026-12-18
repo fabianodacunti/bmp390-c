@@ -62,6 +62,12 @@
 /** @brief Number of checks of the reset before giving up: 20 ms, ten times the power-on time. */
 #define BMP390_RESET_ATTEMPTS (10U)
 
+/** @brief First register of the factory calibration (datasheet table 24). */
+#define BMP390_REG_CALIB (0x31U)
+
+/** @brief Number of bytes of the factory calibration, from 0x31 to 0x45. */
+#define BMP390_CALIB_LENGTH (21U)
+
 /* *****************************************************************************
  * Private Functions
  ******************************************************************************/
@@ -194,6 +200,69 @@ static bmp390_status_t reset_chip(const bmp390_t *dev)
 }
 
 /**
+ * @brief Returns 2 to the power of an integer exponent, exactly.
+ * @param[in] exponent Exponent, from -8 to 65 in the calibration formulas.
+ * @return The power of two; the arithmetic is exact because each step is a multiplication or a division by two.
+ * @note Written out instead of calling pow() or ldexp(), so the library needs no math library for it.
+ */
+static double pow2(int exponent)
+{
+    double value = 1.0;
+
+    for (int i = 0; i < exponent; ++i) {
+        value *= 2.0;
+    }
+    for (int i = 0; i > exponent; --i) {
+        value /= 2.0;
+    }
+    return value;
+}
+
+/**
+ * @brief Joins two bytes, least significant first, into an unsigned 16-bit value.
+ * @param[in] bytes Pointer to the first of the two bytes.
+ * @return The value.
+ */
+static uint16_t u16_le(const uint8_t *bytes)
+{
+    return (uint16_t)(((uint16_t)bytes[1] << 8) | (uint16_t)bytes[0]);
+}
+
+/**
+ * @brief Reads the factory calibration of the chip into the instance.
+ * @param[in,out] dev Instance with the interfaces already copied.
+ * @return BMP390_OK, BMP390_ERR_NOT_FOUND (NACK) or BMP390_ERR_BUS.
+ * @note The conversion of the stored integers to the coefficients is in the datasheet, section 8.4. Each coefficient
+ *       is an integer divided by a power of two, so it is exact in double.
+ */
+static bmp390_status_t read_calib(bmp390_t *dev)
+{
+    uint8_t raw[BMP390_CALIB_LENGTH] = {0};
+    bmp390_status_t status = read_regs(dev, BMP390_REG_CALIB, raw, sizeof(raw));
+
+    if (status != BMP390_OK) {
+        return status;
+    }
+
+    /* Sizes and signs follow the datasheet table 24: the 16-bit ones are least significant byte first. */
+    dev->calib.par_t1 = (double)u16_le(&raw[0]) / pow2(-8);
+    dev->calib.par_t2 = (double)u16_le(&raw[2]) / pow2(30);
+    dev->calib.par_t3 = (double)(int8_t)raw[4] / pow2(48);
+    dev->calib.par_p1 = ((double)(int16_t)u16_le(&raw[5]) - pow2(14)) / pow2(20);
+    dev->calib.par_p2 = ((double)(int16_t)u16_le(&raw[7]) - pow2(14)) / pow2(29);
+    dev->calib.par_p3 = (double)(int8_t)raw[9] / pow2(32);
+    dev->calib.par_p4 = (double)(int8_t)raw[10] / pow2(37);
+    dev->calib.par_p5 = (double)u16_le(&raw[11]) / pow2(-3);
+    dev->calib.par_p6 = (double)u16_le(&raw[13]) / pow2(6);
+    dev->calib.par_p7 = (double)(int8_t)raw[15] / pow2(8);
+    dev->calib.par_p8 = (double)(int8_t)raw[16] / pow2(15);
+    dev->calib.par_p9 = (double)(int16_t)u16_le(&raw[17]) / pow2(48);
+    dev->calib.par_p10 = (double)(int8_t)raw[19] / pow2(48);
+    dev->calib.par_p11 = (double)(int8_t)raw[20] / pow2(65);
+    return BMP390_OK;
+}
+
+/**
  * @brief Puts the chip at rest.
  * @param[in] dev Initialized instance.
  * @return BMP390_OK, BMP390_ERR_NOT_FOUND (NACK) or BMP390_ERR_BUS.
@@ -227,6 +296,10 @@ bmp390_status_t bmp390_init(bmp390_t *dev, const bmp390_interfaces_t *interfaces
 
     if (status == BMP390_OK) {
         status = reset_chip(dev);
+    }
+
+    if (status == BMP390_OK) {
+        status = read_calib(dev);
     }
 
     if (status != BMP390_OK) {

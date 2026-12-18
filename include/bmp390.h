@@ -109,11 +109,30 @@ typedef struct {
     bmp390_transfer_fn i2c_transfer; /**< I2C transaction, or NULL when another bus is used. */
 } bmp390_interfaces_t;
 
+/** @brief Factory calibration of the chip, read at init: the coefficients of the compensation (datasheet 8.4). */
+typedef struct {
+    double par_t1;  /**< Temperature coefficient 1. */
+    double par_t2;  /**< Temperature coefficient 2. */
+    double par_t3;  /**< Temperature coefficient 3. */
+    double par_p1;  /**< Pressure coefficient 1. */
+    double par_p2;  /**< Pressure coefficient 2. */
+    double par_p3;  /**< Pressure coefficient 3. */
+    double par_p4;  /**< Pressure coefficient 4. */
+    double par_p5;  /**< Pressure coefficient 5. */
+    double par_p6;  /**< Pressure coefficient 6. */
+    double par_p7;  /**< Pressure coefficient 7. */
+    double par_p8;  /**< Pressure coefficient 8. */
+    double par_p9;  /**< Pressure coefficient 9. */
+    double par_p10; /**< Pressure coefficient 10. */
+    double par_p11; /**< Pressure coefficient 11. */
+} bmp390_calib_t;
+
 /** @brief One instance of the library, for one chip. Zero it where it is declared: bmp390_t dev = {0}; */
 typedef struct {
     bmp390_interfaces_t interfaces; /**< Copy of the platform functions. */
     bool initialized;               /**< True after a successful bmp390_init(); cleared by bmp390_deinit(). */
     uint32_t chip_id;               /**< Identification read from the chip at init. */
+    bmp390_calib_t calib;           /**< Factory calibration read at init. */
 } bmp390_t;
 
 /** @brief Facts about the library and the state of one instance. */
