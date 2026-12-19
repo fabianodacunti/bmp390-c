@@ -68,6 +68,11 @@ extern "C" {
 /** @brief Fastest I2C clock the chip accepts, in Hz: high speed mode, 3.4 MHz (datasheet table 50). */
 #define BMP390_I2C_MAX_HZ (3400000U)
 
+/** @brief Pass as timeout_ms to bmp390_read() to use the default timeout of the library. */
+#define BMP390_TIMEOUT_DEFAULT (0U)
+/** @brief Default timeout used when BMP390_TIMEOUT_DEFAULT is passed, in ms: the longest conversion plus a margin. */
+#define BMP390_TIMEOUT_DEFAULT_MS (200U)
+
 /* *****************************************************************************
  * Public Types
  ******************************************************************************/
@@ -127,11 +132,19 @@ typedef struct {
     double par_p11; /**< Pressure coefficient 11. */
 } bmp390_calib_t;
 
+/** @brief Result of one measurement. */
+typedef struct {
+    float temperature_c; /**< Temperature, in degrees Celsius; the chip measures from -40 to 85. */
+    float pressure_pa;   /**< Pressure, in pascals; the chip measures from 30000 to 125000. */
+} bmp390_data_t;
+
 /** @brief One instance of the library, for one chip. Zero it where it is declared: bmp390_t dev = {0}; */
 typedef struct {
     bmp390_interfaces_t interfaces; /**< Copy of the platform functions. */
     bool initialized;               /**< True after a successful bmp390_init(); cleared by bmp390_deinit(). */
     uint32_t chip_id;               /**< Identification read from the chip at init. */
+    bmp390_data_t data;             /**< Result of the last read; meaningful only while data_valid is true. */
+    bool data_valid;                /**< True when the last read succeeded; cleared when a new read starts. */
     bmp390_calib_t calib;           /**< Factory calibration read at init. */
 } bmp390_t;
 
@@ -171,6 +184,44 @@ BMP390_NODISCARD bmp390_status_t bmp390_init(bmp390_t *dev, const bmp390_interfa
  * @note The instance is cleared even when the chip could not be put at rest. The bus is not closed.
  */
 BMP390_NODISCARD bmp390_status_t bmp390_deinit(bmp390_t *dev);
+
+/**
+ * @brief Measures the pressure and the temperature in forced mode and waits for the result.
+ * @param[in,out] dev        Initialized instance. Must not be NULL.
+ * @param[out]    data       Receives the result only when the whole read succeeded. Must not be NULL.
+ * @param[in]     timeout_ms Limit of the wait for the conversion, in ms, or BMP390_TIMEOUT_DEFAULT.
+ * @return BMP390_OK on success, BMP390_ERR_ARG, BMP390_ERR_NOT_INIT, BMP390_ERR_NOT_FOUND (NACK), BMP390_ERR_BUS or
+ *         BMP390_ERR_TIMEOUT when the chip did not finish in time.
+ * @note It blocks for up to timeout_ms. A failed read invalidates the stored result and leaves data untouched. The
+ *       conversion takes from 5 to 130 ms, depending on the oversampling (datasheet 3.9).
+ */
+BMP390_NODISCARD bmp390_status_t bmp390_read(bmp390_t *dev, bmp390_data_t *data, uint32_t timeout_ms);
+
+/**
+ * @brief Tells whether the last bmp390_read() succeeded, so that the stored result is valid.
+ * @param[in] dev Instance to ask.
+ * @return true if the most recent bmp390_read() since bmp390_init() returned BMP390_OK; false if it failed, if no read
+ *         was done yet, or for a null or not initialized instance.
+ */
+bool bmp390_has_valid_data(const bmp390_t *dev);
+
+/**
+ * @brief Temperature of the last read, in degrees Celsius.
+ * @param[in] dev Instance to ask.
+ * @return The temperature, or NaN when bmp390_has_valid_data() is false. The age of the value is up to the
+ *         application, which timestamps its reads.
+ * @note Do not build with -ffast-math (NaN would stop working).
+ */
+float bmp390_get_temperature_c(const bmp390_t *dev);
+
+/**
+ * @brief Pressure of the last read, in pascals.
+ * @param[in] dev Instance to ask.
+ * @return The pressure, or NaN when bmp390_has_valid_data() is false. The age of the value is up to the application,
+ *         which timestamps its reads.
+ * @note Do not build with -ffast-math (NaN would stop working).
+ */
+float bmp390_get_pressure_pa(const bmp390_t *dev);
 
 /**
  * @brief Fills a structure with facts about the library and the state of the instance.

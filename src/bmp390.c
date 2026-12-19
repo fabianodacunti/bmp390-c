@@ -17,6 +17,7 @@
  ******************************************************************************/
 #include "bmp390.h"
 
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -25,6 +26,16 @@
 /* *****************************************************************************
  * Private Macros
  ******************************************************************************/
+
+#ifndef BMP390_POLL_MS
+/**
+ * @brief Interval between two checks of "still measuring", in ms.
+ *
+ * One status read is a short transaction, so 1 ms keeps the wait close to the real conversion time (4.82 ms typical at
+ * the lowest oversampling, datasheet table 23).
+ */
+#define BMP390_POLL_MS (1U)
+#endif
 
 /** @brief Name of the library; no parentheses, so it can be joined to other strings. */
 #define BMP390_LIBRARY_NAME "bmp390"
@@ -44,8 +55,23 @@
 /** @brief Bit of BMP390_REG_EVENT set after a power-on or a soft reset (por_detected). */
 #define BMP390_EVENT_POR (0x01U)
 
+/** @brief Register with the "result ready" flags (STATUS, datasheet 4.3.4). */
+#define BMP390_REG_STATUS (0x03U)
+
+/** @brief Bits of BMP390_REG_STATUS set when the pressure and the temperature are ready (drdy_press, drdy_temp). */
+#define BMP390_STATUS_READY (0x60U)
+
+/** @brief First register of the result: pressure in three bytes, then temperature in three (datasheet 4.3.5, 4.3.6). */
+#define BMP390_REG_DATA (0x04U)
+
+/** @brief Number of bytes of the result, read in one burst as the datasheet asks (section 3.10). */
+#define BMP390_DATA_LENGTH (6U)
+
 /** @brief Register that enables the sensors and sets the mode (PWR_CTRL, datasheet 4.3.17). */
 #define BMP390_REG_CONTROL (0x1BU)
+
+/** @brief PWR_CTRL for one measurement: pressure on (bit 0), temperature on (bit 1), forced mode (mode = 01). */
+#define BMP390_CMD_START (0x13U)
 
 /** @brief PWR_CTRL that turns both sensors off and sets sleep mode. */
 #define BMP390_CMD_SLEEP (0x00U)
@@ -275,6 +301,121 @@ static bmp390_status_t power_down(const bmp390_t *dev)
     return write_regs(dev, command, sizeof(command));
 }
 
+/**
+ * @brief Asks the chip to start one measurement.
+ * @param[in] dev Initialized instance.
+ * @return BMP390_OK, BMP390_ERR_NOT_FOUND (NACK) or BMP390_ERR_BUS.
+ */
+static bmp390_status_t start_measurement(const bmp390_t *dev)
+{
+    const uint8_t command[2] = {BMP390_REG_CONTROL, BMP390_CMD_START};
+
+    return write_regs(dev, command, sizeof(command));
+}
+
+/**
+ * @brief Compensates the temperature (datasheet 8.5).
+ * @param[in] raw   Raw temperature, 24 bits.
+ * @param[in] calib Factory calibration.
+ * @return Temperature in degrees Celsius; it is also the t_lin that the pressure compensation needs.
+ */
+static double compensate_temperature(double raw, const bmp390_calib_t *calib)
+{
+    double partial1 = raw - calib->par_t1;
+    double partial2 = partial1 * calib->par_t2;
+
+    return partial2 + (partial1 * partial1) * calib->par_t3;
+}
+
+/**
+ * @brief Compensates the pressure (datasheet 8.6).
+ * @param[in] raw   Raw pressure, 24 bits.
+ * @param[in] t_lin Compensated temperature, from compensate_temperature().
+ * @param[in] calib Factory calibration.
+ * @return Pressure in pascals.
+ */
+static double compensate_pressure(double raw, double t_lin, const bmp390_calib_t *calib)
+{
+    double t2 = t_lin * t_lin;
+    double t3 = t2 * t_lin;
+    double out1 = calib->par_p5 + (calib->par_p6 * t_lin) + (calib->par_p7 * t2) + (calib->par_p8 * t3);
+    double out2 = raw * (calib->par_p1 + (calib->par_p2 * t_lin) + (calib->par_p3 * t2) + (calib->par_p4 * t3));
+    double out3 = ((raw * raw) * (calib->par_p9 + (calib->par_p10 * t_lin))) + ((raw * raw * raw) * calib->par_p11);
+
+    return out1 + out2 + out3;
+}
+
+/**
+ * @brief Reads the result if the chip already has it.
+ * @param[in]  dev   Initialized instance.
+ * @param[out] out   Receives the converted result when ready is set to true.
+ * @param[out] ready Set to false while the chip is still measuring.
+ * @return BMP390_OK, BMP390_ERR_NOT_FOUND (NACK) or BMP390_ERR_BUS; the chip sends no checksum, so never
+ *         BMP390_ERR_CRC.
+ */
+static bmp390_status_t fetch_result(const bmp390_t *dev, bmp390_data_t *out, bool *ready)
+{
+    uint8_t flags = 0U;
+    uint8_t raw[BMP390_DATA_LENGTH] = {0};
+    bmp390_status_t status = read_regs(dev, BMP390_REG_STATUS, &flags, 1U);
+
+    if (status != BMP390_OK) {
+        return status;
+    }
+    if ((flags & BMP390_STATUS_READY) != BMP390_STATUS_READY) {
+        *ready = false; /* Still measuring: ask again after the poll interval. */
+        return BMP390_OK;
+    }
+
+    /* One burst for the six bytes, so the pressure and the temperature belong to the same measurement. */
+    status = read_regs(dev, BMP390_REG_DATA, raw, sizeof(raw));
+    if (status != BMP390_OK) {
+        return status;
+    }
+
+    /* Each value has 24 bits, least significant byte first: pressure first, then temperature. */
+    uint32_t raw_pressure = ((uint32_t)raw[2] << 16) | ((uint32_t)raw[1] << 8) | (uint32_t)raw[0];
+    uint32_t raw_temperature = ((uint32_t)raw[5] << 16) | ((uint32_t)raw[4] << 8) | (uint32_t)raw[3];
+    double t_lin = compensate_temperature((double)raw_temperature, &dev->calib);
+    double pressure = compensate_pressure((double)raw_pressure, t_lin, &dev->calib);
+
+    out->temperature_c = (float)t_lin;
+    out->pressure_pa = (float)pressure;
+    *ready = true;
+    return BMP390_OK;
+}
+
+/**
+ * @brief Starts a measurement and checks for the result until it arrives or the attempts run out.
+ * @param[in]  dev      Initialized instance.
+ * @param[out] out      Receives the result only when BMP390_OK is returned.
+ * @param[in]  attempts Number of checks, each one after BMP390_POLL_MS.
+ * @return BMP390_OK, BMP390_ERR_NOT_FOUND (NACK), BMP390_ERR_BUS or BMP390_ERR_TIMEOUT.
+ */
+static bmp390_status_t measure(const bmp390_t *dev, bmp390_data_t *out, uint32_t attempts)
+{
+    bmp390_status_t status = start_measurement(dev);
+
+    if (status != BMP390_OK) {
+        return status;
+    }
+
+    /* Count the checks instead of reading a clock: the library needs no time source, only delay_ms. */
+    for (uint32_t attempt = 0U; attempt < attempts; ++attempt) {
+        bool ready = false;
+
+        dev->interfaces.delay_ms(BMP390_POLL_MS);
+        status = fetch_result(dev, out, &ready);
+        if (status != BMP390_OK) {
+            return status; /* A bus failure ends the wait at once. */
+        }
+        if (ready) {
+            return BMP390_OK;
+        }
+    }
+    return BMP390_ERR_TIMEOUT;
+}
+
 /* *****************************************************************************
  * Public Functions
  ******************************************************************************/
@@ -326,6 +467,59 @@ bmp390_status_t bmp390_deinit(bmp390_t *dev)
     /* Clear the instance in any case, so it cannot be used by mistake after the deinit. */
     memset(dev, 0, sizeof(*dev));
     return status;
+}
+
+bmp390_status_t bmp390_read(bmp390_t *dev, bmp390_data_t *data, uint32_t timeout_ms)
+{
+    if (dev == NULL || data == NULL) {
+        return BMP390_ERR_ARG;
+    }
+    if (!dev->initialized) {
+        return BMP390_ERR_NOT_INIT;
+    }
+
+    /* The previous result stops counting as soon as a new read starts. */
+    dev->data_valid = false;
+
+    /* The timeout is the wait for the conversion, converted to a number of checks. It rounds up, so the wait is never
+     * shorter than asked. */
+    uint32_t limit_ms = (timeout_ms == BMP390_TIMEOUT_DEFAULT) ? BMP390_TIMEOUT_DEFAULT_MS : timeout_ms;
+    uint32_t attempts = limit_ms / BMP390_POLL_MS;
+    bmp390_data_t local = {0};
+
+    if ((limit_ms % BMP390_POLL_MS) != 0U) {
+        ++attempts;
+    }
+
+    bmp390_status_t status = measure(dev, &local, attempts);
+
+    if (status != BMP390_OK) {
+        return status;
+    }
+
+    /* All or nothing: the result is stored and returned only when the whole read worked. */
+    dev->data = local;
+    dev->data_valid = true;
+    *data = local;
+    return BMP390_OK;
+}
+
+bool bmp390_has_valid_data(const bmp390_t *dev)
+{
+    /* True only for an initialized instance whose last read worked. */
+    return (dev != NULL) && dev->initialized && dev->data_valid;
+}
+
+float bmp390_get_temperature_c(const bmp390_t *dev)
+{
+    /* NaN, and not zero, tells "no valid data" apart from a real reading. */
+    return bmp390_has_valid_data(dev) ? dev->data.temperature_c : NAN;
+}
+
+float bmp390_get_pressure_pa(const bmp390_t *dev)
+{
+    /* NaN, and not zero, tells "no valid data" apart from a real reading. */
+    return bmp390_has_valid_data(dev) ? dev->data.pressure_pa : NAN;
 }
 
 bmp390_status_t bmp390_get_info(const bmp390_t *dev, bmp390_info_t *info)

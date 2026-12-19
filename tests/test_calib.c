@@ -54,6 +54,34 @@ static void test_coefficients(void)
     CHECK(dev.calib.par_p11 == 7.0 / 36893488147419103232.0);
 }
 
+/** @brief The calibration is read at init, used by the read, and read again by a repeated init. */
+static void test_calib_is_used(void)
+{
+    fake_chip_t chip = {0};
+    bmp390_t dev = {0};
+    bmp390_data_t data = {0};
+    bmp390_interfaces_t interfaces = {0};
+
+    fake_chip_init(&chip);
+    interfaces = fake_chip_base_interfaces(&chip);
+
+    CHECK(bmp390_init(&dev, &interfaces) == BMP390_OK);
+    CHECK(bmp390_read(&dev, &data, BMP390_TIMEOUT_DEFAULT) == BMP390_OK);
+    CHECK(fabsf(data.pressure_pa - FAKE_EXPECTED_PRESSURE_PA) < FAKE_TOLERANCE_PA);
+
+    /* The chip now says P1 = 28028 (raw bytes 0x7C, 0x6D); the instance does not know until the init runs again. */
+    chip.regs[FAKE_REG_CALIB + 5U] = 0x7CU;
+    chip.regs[FAKE_REG_CALIB + 6U] = 0x6DU;
+    CHECK(bmp390_read(&dev, &data, BMP390_TIMEOUT_DEFAULT) == BMP390_OK);
+    CHECK(fabsf(data.pressure_pa - FAKE_EXPECTED_PRESSURE_PA) < FAKE_TOLERANCE_PA);
+
+    CHECK(bmp390_init(&dev, &interfaces) == BMP390_OK);
+    CHECK(dev.calib.par_p1 == (28028.0 - 16384.0) / 1048576.0);
+    CHECK(bmp390_read(&dev, &data, BMP390_TIMEOUT_DEFAULT) == BMP390_OK);
+    CHECK(fabsf(data.pressure_pa - 106191.371f) < FAKE_TOLERANCE_PA); /* Computed apart, with P1 = 28028. */
+    CHECK(fabsf(data.temperature_c - FAKE_EXPECTED_TEMPERATURE_C) < FAKE_TOLERANCE_C); /* Not affected by P1. */
+}
+
 /** @brief A failure while reading the calibration leaves the instance not initialized. */
 static void test_calib_failure(void)
 {
@@ -81,6 +109,7 @@ static void test_calib_failure(void)
 int main(void)
 {
     test_coefficients();
+    test_calib_is_used();
     test_calib_failure();
     return check_report("test_calib");
 }

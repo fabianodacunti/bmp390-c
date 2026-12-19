@@ -74,6 +74,52 @@ static void test_init_errors(void)
     CHECK(dev.chip_id == FAKE_CHIP_ID);
 }
 
+/**
+ * @brief The framing: the start command is written, and reads work only if the register address goes in the same call
+ * as the read (the fake refuses a read without it).
+ */
+static void test_framing(void)
+{
+    fake_chip_t chip = {0};
+    bmp390_t dev = {0};
+    bmp390_data_t data = {0};
+    bmp390_interfaces_t interfaces = {0};
+
+    fake_chip_init(&chip);
+    interfaces = make_interfaces(&chip);
+
+    CHECK(bmp390_init(&dev, &interfaces) == BMP390_OK);
+    CHECK(bmp390_read(&dev, &data, BMP390_TIMEOUT_DEFAULT) == BMP390_OK);
+    CHECK(chip.regs[FAKE_REG_CONTROL] == FAKE_CMD_START);
+    CHECK(fabsf(data.pressure_pa - FAKE_EXPECTED_PRESSURE_PA) < FAKE_TOLERANCE_PA);
+}
+
+/** @brief A bus failure during the read gives a bus error and leaves the output intact (all or nothing). */
+static void test_bus_failure(void)
+{
+    fake_chip_t chip = {0};
+    bmp390_t dev = {0};
+    bmp390_data_t data = {.temperature_c = 1.0f, .pressure_pa = 2.0f};
+    bmp390_interfaces_t interfaces = {0};
+
+    fake_chip_init(&chip);
+    interfaces = make_interfaces(&chip);
+    CHECK(bmp390_init(&dev, &interfaces) == BMP390_OK);
+
+    /* A read makes three transactions (start, status, data). Fail the third, which is the data. */
+    chip.fail_after = chip.transactions + 2U;
+    CHECK(bmp390_read(&dev, &data, BMP390_TIMEOUT_DEFAULT) == BMP390_ERR_BUS);
+    CHECK(data.temperature_c == 1.0f);
+    CHECK(data.pressure_pa == 2.0f);
+    CHECK(!bmp390_has_valid_data(&dev));
+    CHECK(isnan(bmp390_get_pressure_pa(&dev)));
+
+    /* The next read, with the bus back, works: nothing is sticky. */
+    chip.fail_after = 0U;
+    CHECK(bmp390_read(&dev, &data, BMP390_TIMEOUT_DEFAULT) == BMP390_OK);
+    CHECK(fabsf(data.temperature_c - FAKE_EXPECTED_TEMPERATURE_C) < FAKE_TOLERANCE_C);
+}
+
 /* *****************************************************************************
  * Public Functions
  ******************************************************************************/
@@ -82,5 +128,7 @@ int main(void)
 {
     test_one_bus();
     test_init_errors();
+    test_framing();
+    test_bus_failure();
     return check_report("test_i2c");
 }

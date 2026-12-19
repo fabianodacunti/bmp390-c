@@ -42,11 +42,27 @@ static void test_arguments(void)
     CHECK(bmp390_deinit(NULL) == BMP390_ERR_ARG);
 }
 
+/** @brief A zeroed instance is not initialized and has no data. */
+static void test_not_initialized(void)
+{
+    bmp390_t dev = {0};
+    bmp390_data_t data = {0};
+
+    CHECK(bmp390_read(&dev, &data, BMP390_TIMEOUT_DEFAULT) == BMP390_ERR_NOT_INIT);
+    CHECK(!bmp390_has_valid_data(&dev));
+    CHECK(!bmp390_has_valid_data(NULL));
+    CHECK(isnan(bmp390_get_temperature_c(&dev)));
+    CHECK(isnan(bmp390_get_pressure_pa(&dev)));
+    CHECK(isnan(bmp390_get_temperature_c(NULL)));
+    CHECK(isnan(bmp390_get_pressure_pa(NULL)));
+}
+
 /** @brief Life cycle: init, repeated init (also with the stored interfaces), read arguments and deinit. */
 static void test_life_cycle(void)
 {
     fake_chip_t chip = {0};
     bmp390_t dev = {0};
+    bmp390_data_t data = {0};
     bmp390_interfaces_t interfaces = {0};
 
     fake_chip_init(&chip);
@@ -60,8 +76,117 @@ static void test_life_cycle(void)
     CHECK(bmp390_init(&dev, &dev.interfaces) == BMP390_OK);
     CHECK(dev.initialized);
 
+    CHECK(bmp390_read(&dev, NULL, BMP390_TIMEOUT_DEFAULT) == BMP390_ERR_ARG);
+    CHECK(bmp390_read(NULL, &data, BMP390_TIMEOUT_DEFAULT) == BMP390_ERR_ARG);
     CHECK(bmp390_deinit(&dev) == BMP390_OK);
     CHECK(!dev.initialized);
+    CHECK(bmp390_read(&dev, &data, BMP390_TIMEOUT_DEFAULT) == BMP390_ERR_NOT_INIT);
+}
+
+/** @brief The timeout is counted in checks, and the default is used when asked. */
+static void test_timeout(void)
+{
+    fake_chip_t chip = {0};
+    bmp390_t dev = {0};
+    bmp390_data_t data = {.temperature_c = 1.0f, .pressure_pa = 2.0f};
+    bmp390_interfaces_t interfaces = {0};
+
+    fake_chip_init(&chip);
+    interfaces = fake_chip_base_interfaces(&chip);
+    CHECK(bmp390_init(&dev, &interfaces) == BMP390_OK);
+
+    /* A chip that never gets ready: the wait ends by the timeout. */
+    chip.polls_before_ready = 1000U;
+
+    fake_delay_reset();
+    CHECK(bmp390_read(&dev, &data, BMP390_TIMEOUT_DEFAULT) == BMP390_ERR_TIMEOUT);
+    CHECK(fake_delay_count() == BMP390_TIMEOUT_DEFAULT_MS);
+
+    fake_delay_reset();
+    CHECK(bmp390_read(&dev, &data, 5U) == BMP390_ERR_TIMEOUT);
+    CHECK(fake_delay_count() == 5U);
+
+    /* A failed read leaves the output untouched and invalidates the stored result. */
+    CHECK(data.temperature_c == 1.0f);
+    CHECK(data.pressure_pa == 2.0f);
+    CHECK(!bmp390_has_valid_data(&dev));
+    CHECK(isnan(bmp390_get_temperature_c(&dev)));
+    CHECK(isnan(bmp390_get_pressure_pa(&dev)));
+
+    /* A failed read is not sticky: the next one, with the chip ready, works. */
+    chip.polls_before_ready = 0U;
+    CHECK(bmp390_read(&dev, &data, BMP390_TIMEOUT_DEFAULT) == BMP390_OK);
+    CHECK(bmp390_has_valid_data(&dev));
+}
+
+/** @brief The result is read only when both flags of the status are up: the pressure alone is not enough. */
+static void test_both_flags(void)
+{
+    fake_chip_t chip = {0};
+    bmp390_t dev = {0};
+    bmp390_data_t data = {0};
+    bmp390_interfaces_t interfaces = {0};
+
+    fake_chip_init(&chip);
+    interfaces = fake_chip_base_interfaces(&chip);
+    CHECK(bmp390_init(&dev, &interfaces) == BMP390_OK);
+
+    chip.temperature_never_ready = true;
+    CHECK(bmp390_read(&dev, &data, 10U) == BMP390_ERR_TIMEOUT);
+    CHECK(!bmp390_has_valid_data(&dev));
+
+    chip.temperature_never_ready = false;
+    CHECK(bmp390_read(&dev, &data, BMP390_TIMEOUT_DEFAULT) == BMP390_OK);
+}
+
+/** @brief A good read delivers, stores and exposes the result. */
+static void test_read(void)
+{
+    fake_chip_t chip = {0};
+    bmp390_t dev = {0};
+    bmp390_data_t data = {0};
+    bmp390_interfaces_t interfaces = {0};
+
+    fake_chip_init(&chip);
+    interfaces = fake_chip_base_interfaces(&chip);
+    chip.polls_before_ready = 3U;
+
+    CHECK(bmp390_init(&dev, &interfaces) == BMP390_OK);
+
+    fake_delay_reset();
+    CHECK(bmp390_read(&dev, &data, BMP390_TIMEOUT_DEFAULT) == BMP390_OK);
+    CHECK(fake_delay_count() == 4U); /* Three checks "not ready" and one "ready". */
+    CHECK(fabsf(data.temperature_c - FAKE_EXPECTED_TEMPERATURE_C) < FAKE_TOLERANCE_C);
+    CHECK(fabsf(data.pressure_pa - FAKE_EXPECTED_PRESSURE_PA) < FAKE_TOLERANCE_PA);
+    CHECK(bmp390_has_valid_data(&dev));
+    CHECK(bmp390_get_temperature_c(&dev) == data.temperature_c);
+    CHECK(bmp390_get_pressure_pa(&dev) == data.pressure_pa);
+}
+
+/** @brief Bus problems after the init: a NACK is "not found", anything else is a bus error. */
+static void test_bus_errors(void)
+{
+    fake_chip_t chip = {0};
+    bmp390_t dev = {0};
+    bmp390_data_t data = {.temperature_c = 1.0f, .pressure_pa = 2.0f};
+    bmp390_interfaces_t interfaces = {0};
+
+    fake_chip_init(&chip);
+    interfaces = fake_chip_base_interfaces(&chip);
+    CHECK(bmp390_init(&dev, &interfaces) == BMP390_OK);
+
+    chip.nack = true;
+    CHECK(bmp390_read(&dev, &data, BMP390_TIMEOUT_DEFAULT) == BMP390_ERR_NOT_FOUND);
+    chip.nack = false;
+
+    chip.fail_code = BMP390_BUS_ERR_TIMEOUT;
+    CHECK(bmp390_read(&dev, &data, BMP390_TIMEOUT_DEFAULT) == BMP390_ERR_BUS);
+    chip.fail_code = BMP390_BUS_OK;
+
+    CHECK(data.temperature_c == 1.0f);
+    CHECK(data.pressure_pa == 2.0f);
+    CHECK(!bmp390_has_valid_data(&dev));
+    CHECK(bmp390_read(&dev, &data, BMP390_TIMEOUT_DEFAULT) == BMP390_OK);
 }
 
 /** @brief The information works before the init, after a failed init and after a good one. */
@@ -133,12 +258,14 @@ static void test_deinit_sleeps(void)
 {
     fake_chip_t chip = {0};
     bmp390_t dev = {0};
+    bmp390_data_t data = {0};
     bmp390_interfaces_t interfaces = {0};
 
     fake_chip_init(&chip);
     interfaces = fake_chip_base_interfaces(&chip);
     CHECK(bmp390_init(&dev, &interfaces) == BMP390_OK);
-    chip.regs[FAKE_REG_CONTROL] = FAKE_CMD_START; /* A measurement left running. */
+    CHECK(bmp390_read(&dev, &data, BMP390_TIMEOUT_DEFAULT) == BMP390_OK);
+    CHECK(chip.regs[FAKE_REG_CONTROL] == FAKE_CMD_START);
 
     CHECK(bmp390_deinit(&dev) == BMP390_OK);
     CHECK(chip.regs[FAKE_REG_CONTROL] == 0U);
@@ -162,7 +289,12 @@ static void test_names(void)
 int main(void)
 {
     test_arguments();
+    test_not_initialized();
     test_life_cycle();
+    test_timeout();
+    test_read();
+    test_both_flags();
+    test_bus_errors();
     test_info();
     test_reset();
     test_deinit_sleeps();
