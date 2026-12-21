@@ -114,6 +114,22 @@ typedef struct {
     bmp390_transfer_fn i2c_transfer; /**< I2C transaction, or NULL when another bus is used. */
 } bmp390_interfaces_t;
 
+/** @brief Samples averaged in one conversion of a quantity; each value is the content of the register field. */
+typedef enum {
+    BMP390_OVERSAMPLING_X1 = 0, /**< One sample: no oversampling. */
+    BMP390_OVERSAMPLING_X2,     /**< Two samples. */
+    BMP390_OVERSAMPLING_X4,     /**< Four samples. */
+    BMP390_OVERSAMPLING_X8,     /**< Eight samples. */
+    BMP390_OVERSAMPLING_X16,    /**< Sixteen samples. */
+    BMP390_OVERSAMPLING_X32     /**< Thirty-two samples. */
+} bmp390_oversampling_t;
+
+/** @brief Choices of the user. */
+typedef struct {
+    bmp390_oversampling_t oversampling_pressure;    /**< Samples averaged per pressure conversion. */
+    bmp390_oversampling_t oversampling_temperature; /**< Samples averaged per temperature conversion. */
+} bmp390_config_t;
+
 /** @brief Factory calibration of the chip, read at init: the coefficients of the compensation (datasheet 8.4). */
 typedef struct {
     double par_t1;  /**< Temperature coefficient 1. */
@@ -145,6 +161,7 @@ typedef struct {
     uint32_t chip_id;               /**< Identification read from the chip at init. */
     bmp390_data_t data;             /**< Result of the last read; meaningful only while data_valid is true. */
     bool data_valid;                /**< True when the last read succeeded; cleared when a new read starts. */
+    bmp390_config_t config;         /**< Configuration in use; zero until the init succeeded. */
     bmp390_calib_t calib;           /**< Factory calibration read at init. */
 } bmp390_t;
 
@@ -155,8 +172,9 @@ typedef struct {
     const char *library_version; /**< Version of the library, equal to the repository tag. */
     const char *chip_name;       /**< Name of the chip, for example "BMP390". */
     /* Of the instance: valid only when initialized is true; zero otherwise. */
-    bool initialized; /**< True after a successful bmp390_init(). */
-    uint32_t chip_id; /**< Identification read from the chip at init, for example 0x60. */
+    bool initialized;       /**< True after a successful bmp390_init(). */
+    uint32_t chip_id;       /**< Identification read from the chip at init, for example 0x60. */
+    bmp390_config_t config; /**< Configuration in use, valid when initialized is true. */
 } bmp390_info_t;
 
 /* *****************************************************************************
@@ -172,7 +190,7 @@ typedef struct {
  *         chip does not answer or is not the expected one, BMP390_ERR_BUS for a bus failure, BMP390_ERR_TIMEOUT when
  *         the chip did not finish the reset.
  * @note After a failure the instance stays not initialized. The init resets the chip, so every setting of the chip
- *       goes back to its default.
+ *       goes back to its default, and then applies bmp390_config_default().
  */
 BMP390_NODISCARD bmp390_status_t bmp390_init(bmp390_t *dev, const bmp390_interfaces_t *interfaces);
 
@@ -233,6 +251,24 @@ float bmp390_get_pressure_pa(const bmp390_t *dev);
  *       program. Nothing is printed: the caller prints.
  */
 BMP390_NODISCARD bmp390_status_t bmp390_get_info(const bmp390_t *dev, bmp390_info_t *info);
+
+/**
+ * @brief Default configuration, to be edited by the caller and given to bmp390_configure().
+ * @return The default configuration, the one bmp390_init() applies: pressure x8 and temperature x1.
+ */
+bmp390_config_t bmp390_config_default(void);
+
+/**
+ * @brief Validates a configuration, writes it to the chip and reads it back.
+ * @param[in,out] dev    Initialized instance. Must not be NULL.
+ * @param[in]     config Configuration to apply. Must not be NULL.
+ * @return BMP390_OK, BMP390_ERR_ARG (null or out of range), BMP390_ERR_NOT_INIT, BMP390_ERR_NOT_FOUND (NACK) or
+ *         BMP390_ERR_BUS (also when what was read back is not what was written).
+ * @note The configuration of the instance changes only when everything worked. After a failure the chip may be
+ *       half configured while the instance keeps the old configuration: call bmp390_init() to recover, and then
+ *       bmp390_configure() again.
+ */
+BMP390_NODISCARD bmp390_status_t bmp390_configure(bmp390_t *dev, const bmp390_config_t *config);
 
 /**
  * @brief Name of a status as text, for logs.

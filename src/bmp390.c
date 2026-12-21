@@ -88,6 +88,21 @@
 /** @brief Number of checks of the reset before giving up: 20 ms, ten times the power-on time. */
 #define BMP390_RESET_ATTEMPTS (10U)
 
+/** @brief Register that holds the oversampling of both quantities (OSR, datasheet 4.3.18). */
+#define BMP390_REG_CONFIG (0x1CU)
+
+/** @brief Bits of BMP390_REG_CONFIG that hold the oversampling of the pressure (osr_p). */
+#define BMP390_OSR_P_MASK (0x07U)
+
+/** @brief Position of the oversampling of the pressure in BMP390_REG_CONFIG. */
+#define BMP390_OSR_P_SHIFT (0U)
+
+/** @brief Bits of BMP390_REG_CONFIG that hold the oversampling of the temperature (osr_t). */
+#define BMP390_OSR_T_MASK (0x38U)
+
+/** @brief Position of the oversampling of the temperature in BMP390_REG_CONFIG. */
+#define BMP390_OSR_T_SHIFT (3U)
+
 /** @brief First register of the factory calibration (datasheet table 24). */
 #define BMP390_REG_CALIB (0x31U)
 
@@ -164,6 +179,29 @@ static bmp390_status_t read_regs(const bmp390_t *dev, uint8_t reg, uint8_t *data
     }
 
     return BMP390_ERR_ARG;
+}
+
+/**
+ * @brief Changes only the bits of a mask in a register, keeping the others.
+ * @param[in] dev   Instance with the interfaces already copied.
+ * @param[in] reg   Address of the register.
+ * @param[in] mask  Bits to change.
+ * @param[in] value New value of those bits, already shifted to their position.
+ * @return BMP390_OK, BMP390_ERR_NOT_FOUND (NACK) or BMP390_ERR_BUS.
+ * @note The register is always read from the chip, with no cache, and always written back.
+ */
+static bmp390_status_t update_bits(const bmp390_t *dev, uint8_t reg, uint8_t mask, uint8_t value)
+{
+    uint8_t current = 0U;
+    bmp390_status_t status = read_regs(dev, reg, &current, 1U);
+
+    if (status != BMP390_OK) {
+        return status;
+    }
+
+    const uint8_t command[2] = {reg, (uint8_t)((current & ~mask) | (value & mask))};
+
+    return write_regs(dev, command, sizeof(command));
 }
 
 /**
@@ -285,6 +323,52 @@ static bmp390_status_t read_calib(bmp390_t *dev)
     dev->calib.par_p9 = (double)(int16_t)u16_le(&raw[17]) / pow2(48);
     dev->calib.par_p10 = (double)(int8_t)raw[19] / pow2(48);
     dev->calib.par_p11 = (double)(int8_t)raw[20] / pow2(65);
+    return BMP390_OK;
+}
+
+/**
+ * @brief Tells whether every field of a configuration is inside its range.
+ * @param[in] config Configuration to check; not NULL.
+ * @return true if the configuration can be applied.
+ */
+static bool config_valid(const bmp390_config_t *config)
+{
+    return ((uint32_t)config->oversampling_pressure <= (uint32_t)BMP390_OVERSAMPLING_X32) &&
+           ((uint32_t)config->oversampling_temperature <= (uint32_t)BMP390_OVERSAMPLING_X32);
+}
+
+/**
+ * @brief Writes a configuration to the chip, reads it back and, if it matches, keeps it in the instance.
+ * @param[in,out] dev    Instance with the interfaces already copied.
+ * @param[in]     config Valid configuration to apply.
+ * @return BMP390_OK, BMP390_ERR_NOT_FOUND (NACK) or BMP390_ERR_BUS (also when what was read back is not what was
+ *         written).
+ * @note Both oversampling fields are in the same register, so one update_bits() call writes them together.
+ */
+static bmp390_status_t apply_config(bmp390_t *dev, const bmp390_config_t *config)
+{
+    uint8_t mask = (uint8_t)(BMP390_OSR_P_MASK | BMP390_OSR_T_MASK);
+    uint8_t value = (uint8_t)(((uint32_t)config->oversampling_pressure << BMP390_OSR_P_SHIFT) |
+                              ((uint32_t)config->oversampling_temperature << BMP390_OSR_T_SHIFT));
+    uint8_t readback = 0U;
+
+    /* One read-modify-write for the whole register: the fields change together and the other bits are kept. */
+    bmp390_status_t status = update_bits(dev, BMP390_REG_CONFIG, mask, value);
+
+    if (status != BMP390_OK) {
+        return status;
+    }
+
+    /* Read back what the chip kept: a write that was ignored must not look like a success. */
+    status = read_regs(dev, BMP390_REG_CONFIG, &readback, 1U);
+    if (status != BMP390_OK) {
+        return status;
+    }
+    if ((readback & mask) != value) {
+        return BMP390_ERR_BUS;
+    }
+
+    dev->config = *config;
     return BMP390_OK;
 }
 
@@ -443,6 +527,12 @@ bmp390_status_t bmp390_init(bmp390_t *dev, const bmp390_interfaces_t *interfaces
         status = read_calib(dev);
     }
 
+    if (status == BMP390_OK) {
+        bmp390_config_t config = bmp390_config_default();
+
+        status = apply_config(dev, &config);
+    }
+
     if (status != BMP390_OK) {
         return status; /* The instance stays not initialized; calling init again is the recovery. */
     }
@@ -536,7 +626,31 @@ bmp390_status_t bmp390_get_info(const bmp390_t *dev, bmp390_info_t *info)
     /* The part of the instance is zero until the init succeeded, so a failed init shows "not initialized". */
     info->initialized = dev->initialized;
     info->chip_id = dev->initialized ? dev->chip_id : 0U;
+    info->config = dev->config; /* Zero until the init succeeded. */
     return BMP390_OK;
+}
+
+bmp390_config_t bmp390_config_default(void)
+{
+    /* Pressure x8 and temperature x1: the pressure is the quantity that benefits from the averaging (datasheet 3.4.4),
+     * and one conversion of about 19 ms is no problem at the low reading rate of a weather application. */
+    bmp390_config_t config = {.oversampling_pressure = BMP390_OVERSAMPLING_X8,
+                              .oversampling_temperature = BMP390_OVERSAMPLING_X1};
+
+    return config;
+}
+
+bmp390_status_t bmp390_configure(bmp390_t *dev, const bmp390_config_t *config)
+{
+    if (dev == NULL || config == NULL || !config_valid(config)) {
+        return BMP390_ERR_ARG;
+    }
+    if (!dev->initialized) {
+        return BMP390_ERR_NOT_INIT;
+    }
+
+    /* On a failure the chip may be half configured while the instance keeps the old configuration: init recovers. */
+    return apply_config(dev, config);
 }
 
 const char *bmp390_status_name(bmp390_status_t status)
