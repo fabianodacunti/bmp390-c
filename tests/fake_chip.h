@@ -124,6 +124,17 @@ bmp390_interfaces_t fake_chip_base_interfaces(fake_chip_t *chip);
 int fake_i2c_transfer(void *context, const uint8_t *tx, size_t tx_length, uint8_t *rx, size_t rx_length);
 
 /**
+ * @brief SPI bus function with the contract of bmp390_transfer_fn, backed by a fake chip.
+ * @param[in,out] context   Pointer to a fake_chip_t.
+ * @param[in]     tx        Bytes to send; the first one is the control byte (bit 7 set to read).
+ * @param[in]     tx_length Number of bytes to send.
+ * @param[out]    rx        Buffer for the bytes to read; the first one is the dummy byte.
+ * @param[in]     rx_length Number of bytes to read, including the dummy byte.
+ * @return BMP390_BUS_OK, BMP390_BUS_ERR_ARG for a frame the chip would not understand, or the error the test asked for.
+ */
+int fake_spi_transfer(void *context, const uint8_t *tx, size_t tx_length, uint8_t *rx, size_t rx_length);
+
+/**
  * @brief Fake delay that only counts its calls.
  * @param[in] ms Time asked for; ignored.
  */

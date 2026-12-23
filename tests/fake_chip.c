@@ -20,6 +20,11 @@
 /** @brief Largest read the fake accepts in one transaction, in bytes. */
 #define FAKE_READ_MAX (32U)
 
+/** @brief Bit 7 of the SPI control byte: set to read, clear to write. */
+#define FAKE_SPI_READ_BIT (0x80U)
+/** @brief Byte the fake sends in place of the dummy byte, so a library that does not skip it is caught. */
+#define FAKE_SPI_DUMMY (0xA5U)
+
 /* *****************************************************************************
  * Private Variables
  ******************************************************************************/
@@ -139,6 +144,7 @@ bmp390_interfaces_t fake_chip_base_interfaces(fake_chip_t *chip)
 
     /* The base tests use I2C when the library has it, and SPI otherwise. */
     interfaces.i2c_transfer = fake_i2c_transfer;
+    interfaces.spi_transfer = NULL; /* I2C wins when the library has both buses. */
     return interfaces;
 }
 
@@ -153,6 +159,38 @@ int fake_i2c_transfer(void *context, const uint8_t *tx, size_t tx_length, uint8_
     /* A read is the address and the read in one call, which is the repeated start: a call without the address is
      * refused above, so a library that splits it in two would fail its tests. */
     return chip_access(chip, tx[0], &tx[1], tx_length - 1U, rx, rx_length);
+}
+
+int fake_spi_transfer(void *context, const uint8_t *tx, size_t tx_length, uint8_t *rx, size_t rx_length)
+{
+    fake_chip_t *chip = (fake_chip_t *)context;
+    uint8_t body[FAKE_READ_MAX] = {0};
+    bool is_read = (tx_length > 0U) && ((tx[0] & FAKE_SPI_READ_BIT) != 0U);
+
+    if (tx_length == 0U) {
+        return BMP390_BUS_ERR_ARG;
+    }
+
+    if (rx_length == 0U) {
+        /* Write: the control byte has bit 7 clear. */
+        if (is_read) {
+            return BMP390_BUS_ERR_ARG;
+        }
+        return chip_access(chip, tx[0], &tx[1], tx_length - 1U, NULL, 0U);
+    }
+
+    /* Read: a control byte with bit 7 set, then one dummy byte, then the data. */
+    if (!is_read || tx_length != 1U || rx_length < 2U || (rx_length - 1U) > FAKE_READ_MAX) {
+        return BMP390_BUS_ERR_ARG;
+    }
+
+    int code = chip_access(chip, (uint8_t)(tx[0] & ~FAKE_SPI_READ_BIT), NULL, 0U, body, rx_length - 1U);
+
+    if (code == BMP390_BUS_OK) {
+        rx[0] = FAKE_SPI_DUMMY;
+        memcpy(&rx[1], body, rx_length - 1U);
+    }
+    return code;
 }
 
 void fake_delay_ms(uint32_t ms)

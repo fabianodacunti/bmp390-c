@@ -68,6 +68,11 @@ extern "C" {
 /** @brief Fastest I2C clock the chip accepts, in Hz: high speed mode, 3.4 MHz (datasheet table 50). */
 #define BMP390_I2C_MAX_HZ (3400000U)
 
+/** @brief SPI mode the library needs, from 0 to 3: the chip accepts modes 0 and 3 (datasheet 5.3). */
+#define BMP390_SPI_MODE (0U)
+/** @brief Fastest SPI clock the chip accepts, in Hz: 10 MHz (datasheet table 51). */
+#define BMP390_SPI_MAX_HZ (10000000U)
+
 /** @brief Pass as timeout_ms to bmp390_read() to use the default timeout of the library. */
 #define BMP390_TIMEOUT_DEFAULT (0U)
 /** @brief Default timeout used when BMP390_TIMEOUT_DEFAULT is passed, in ms: the longest conversion plus a margin. */
@@ -112,6 +117,7 @@ typedef struct {
     bmp390_delay_ms_fn delay_ms;     /**< Waits for the given time; required. */
     void *context;                   /**< Passed back, untouched, to the bus function; may be NULL. */
     bmp390_transfer_fn i2c_transfer; /**< I2C transaction, or NULL when another bus is used. */
+    bmp390_transfer_fn spi_transfer; /**< SPI transaction, or NULL when another bus is used. */
 } bmp390_interfaces_t;
 
 /** @brief Samples averaged in one conversion of a quantity; each value is the content of the register field. */

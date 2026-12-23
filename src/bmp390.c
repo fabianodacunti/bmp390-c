@@ -109,6 +109,15 @@
 /** @brief Number of bytes of the factory calibration, from 0x31 to 0x45. */
 #define BMP390_CALIB_LENGTH (21U)
 
+/** @brief Bit 7 of the SPI control byte: set to read, clear to write (datasheet 5.3). */
+#define BMP390_SPI_READ_BIT (0x80U)
+
+/** @brief Dummy bytes the chip sends before the data of an SPI read (datasheet 5.3.2). */
+#define BMP390_SPI_DUMMY_BYTES (1U)
+
+/** @brief Largest SPI frame the library builds, in bytes: the calibration (21) plus the dummy byte. */
+#define BMP390_SPI_FRAME_MAX (22U)
+
 /* *****************************************************************************
  * Private Functions
  ******************************************************************************/
@@ -123,6 +132,10 @@ static bool interfaces_valid(const bmp390_interfaces_t *interfaces)
     uint32_t buses = 0U;
 
     if (interfaces->i2c_transfer != NULL) {
+        ++buses;
+    }
+
+    if (interfaces->spi_transfer != NULL) {
         ++buses;
     }
 
@@ -160,6 +173,17 @@ static bmp390_status_t write_regs(const bmp390_t *dev, const uint8_t *data, size
         return bus_status(dev->interfaces.i2c_transfer(dev->interfaces.context, data, length, NULL, 0U));
     }
 
+    if (dev->interfaces.spi_transfer != NULL) {
+        uint8_t frame[BMP390_SPI_FRAME_MAX] = {0};
+
+        if (length > sizeof(frame)) {
+            return BMP390_ERR_ARG;
+        }
+        memcpy(frame, data, length);
+        frame[0] &= (uint8_t)~BMP390_SPI_READ_BIT; /* Bit 7 clear: write. */
+        return bus_status(dev->interfaces.spi_transfer(dev->interfaces.context, frame, length, NULL, 0U));
+    }
+
     return BMP390_ERR_ARG;
 }
 
@@ -176,6 +200,24 @@ static bmp390_status_t read_regs(const bmp390_t *dev, uint8_t reg, uint8_t *data
     if (dev->interfaces.i2c_transfer != NULL) {
         /* One call writes the register address, repeats the start and reads. */
         return bus_status(dev->interfaces.i2c_transfer(dev->interfaces.context, &reg, 1U, data, length));
+    }
+
+    if (dev->interfaces.spi_transfer != NULL) {
+        /* A control byte with the read bit set, then the dummy byte(s), then the data. */
+        uint8_t control = (uint8_t)(reg | BMP390_SPI_READ_BIT);
+        uint8_t rx[BMP390_SPI_FRAME_MAX] = {0};
+
+        if (length > sizeof(rx) - BMP390_SPI_DUMMY_BYTES) {
+            return BMP390_ERR_ARG;
+        }
+
+        int code =
+            dev->interfaces.spi_transfer(dev->interfaces.context, &control, 1U, rx, length + BMP390_SPI_DUMMY_BYTES);
+
+        if (code == BMP390_BUS_OK) {
+            memcpy(data, &rx[BMP390_SPI_DUMMY_BYTES], length);
+        }
+        return bus_status(code);
     }
 
     return BMP390_ERR_ARG;
