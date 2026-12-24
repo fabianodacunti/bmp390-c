@@ -16,6 +16,88 @@
  * @copyright SPDX-License-Identifier: MIT
  ******************************************************************************/
 
+/**
+ * @defgroup bmp390_contract Contract of the bmp390 library
+ *
+ * - Bus: exactly one bus member of bmp390_interfaces_t is set.
+ * - I2C transfer function (i2c_transfer, of type bmp390_transfer_fn):
+ *   - The tx bytes include the register address. Reading a register: tx is the address of the register.
+ *   - OK only if every byte was transferred; from 1 to N bytes per call.
+ *   - Writing then reading is one call with both lengths above zero (repeated start). The chip also accepts a stop
+ *     between the address and the read (datasheet 5.2.2), so a platform without repeated start can do it in two steps.
+ *   - The I2C address is inside the context (adapter side). Possible addresses: BMP390_I2C_ADDR_LOW and
+ *     BMP390_I2C_ADDR_HIGH. Fastest clock: BMP390_I2C_MAX_HZ.
+ * - SPI transfer function (spi_transfer, of type bmp390_transfer_fn):
+ *   - It sends the tx bytes and then reads rx_length bytes, with the chip select active during the whole call.
+ *   - The framing of the chip (read bit, dummy byte) is inside the library: the caller sees the I2C contract.
+ *   - The chip select and the SPI mode are the platform's job, inside the context. Required mode: BMP390_SPI_MODE.
+ *     Fastest clock: BMP390_SPI_MAX_HZ.
+ * - Largest transaction: 2 bytes sent and 21 bytes read per call over I2C (the factory calibration), or 1 byte sent
+ *   and 22 read over SPI (the dummy byte included); the adapter must accept at least these sizes.
+ * - Error codes: the convention of BMP390_BUS_* below, defined in this header. A NACK is reported as
+ *   BMP390_ERR_NOT_FOUND, any other bus problem as BMP390_ERR_BUS.
+ * - Interfaces: delay_ms is required and so is exactly one bus member; a null required pointer makes
+ *   bmp390_init() return BMP390_ERR_ARG. There are no optional members.
+ * - Context: the same for every call, may be NULL, owned by the caller and alive until bmp390_deinit().
+ * - Timeout: unit ms; BMP390_TIMEOUT_DEFAULT_MS = 200, which covers the longest conversion (oversampling x32 in both
+ *   quantities, about 130 ms, datasheet 3.9.2); it measures the wait for the conversion, not the bus, and it is counted
+ *   in checks, each one after a delay_ms() call; maximum blocking time: bmp390_read() up to the timeout, bmp390_init()
+ *   up to 20 ms waiting for the reset, and the other functions only the bus time.
+ * - Configuration: bmp390_init() always applies bmp390_config_default(), so after a recovery call bmp390_init()
+ *   the caller applies its own choices again with bmp390_configure(). bmp390_configure() validates, writes, reads
+ *   back and, only if everything worked, replaces the configuration of the instance.
+ * - Tasks: one task per instance; different instances are independent if the adapter serializes the bus.
+ * - Life cycle: the caller zeroes the instance (bmp390_t dev = {0};); bmp390_init() does I/O, zeroes it again,
+ *   works with the chip in any state and may be repeated, also with the interfaces stored in the instance (it is
+ *   the recovery); bmp390_deinit() turns both sensors off and sets the sleep mode, and it does not close the bus.
+ * - Results: fields with unit and range; bmp390_read() delivers the result in the parameter and stores it; the
+ *   accessors return the value of the last read if it worked, NaN otherwise; bmp390_has_valid_data() tells
+ *   whether the last read worked; the age is up to the application.
+ * - delay_ms: required because this library waits; takes no context; it must wait at least the time asked
+ *   (rounding up to the platform tick), may block or yield to an RTOS, and the timeout of bmp390_read() relies on it.
+ * - Example: below (the same as examples/esp_idf/main/main.c); the only dependency of the library is C99.
+ *
+ * @par Example
+ * @code
+ * #include <stdio.h>
+ *
+ * #include "adapter.h"
+ * #include "bmp390.h"
+ *
+ * void app_main(void)
+ * {
+ *     i2c_master_bus_config_t bus_config = {
+ *         .i2c_port = I2C_NUM_0,
+ *         .sda_io_num = GPIO_NUM_8,
+ *         .scl_io_num = GPIO_NUM_9,
+ *         .clk_source = I2C_CLK_SRC_DEFAULT,
+ *         .glitch_ignore_cnt = 7,
+ *         .flags.enable_internal_pullup = true,
+ *     };
+ *     i2c_master_bus_handle_t i2c_bus = NULL;
+ *     adapter_i2c_t bus = {0};
+ *     bmp390_t dev = {0};
+ *     bmp390_data_t data = {0};
+ *
+ *     if (i2c_new_master_bus(&bus_config, &i2c_bus) != ESP_OK ||
+ *         adapter_i2c_init(&bus, i2c_bus, BMP390_I2C_ADDR_LOW, 400000U, ADAPTER_I2C_TIMEOUT_DEFAULT_MS) != ESP_OK) {
+ *         printf("bus not created\n");
+ *         return;
+ *     }
+ *
+ *     bmp390_interfaces_t interfaces = {ADAPTER_I2C_INTERFACES(&bus), .delay_ms = adapter_delay_ms};
+ *
+ *     if (bmp390_init(&dev, &interfaces) != BMP390_OK) {
+ *         printf("chip not found\n");
+ *         return;
+ *     }
+ *     if (bmp390_read(&dev, &data, BMP390_TIMEOUT_DEFAULT) == BMP390_OK) {
+ *         printf("%.2f C, %.1f Pa\n", (double)data.temperature_c, (double)data.pressure_pa);
+ *     }
+ * }
+ * @endcode
+ */
+
 #ifndef BMP390_H
 #define BMP390_H
 

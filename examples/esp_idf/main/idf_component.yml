@@ -1,0 +1,6 @@
+dependencies:
+  adapter-esp-idf:
+    git: https://github.com/fabianodacunti/adapter-esp-idf.git
+  bmp390-c:
+    path: ../../..
+  idf: ">=6.1"
