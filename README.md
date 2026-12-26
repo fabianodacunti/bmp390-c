@@ -24,8 +24,9 @@ the interrupt pin are not used.
 
 ## Buses
 
-- I2C: addresses 0x76 (SDO to ground) and 0x77 (SDO to the supply of the interface); the chip accepts up to 3.4 MHz
-  (high speed mode). Not validated on hardware yet.
+- I2C: addresses 0x76 (SDO to ground) and 0x77 (SDO to the supply of the interface). Up to 400 kHz in fast mode; the
+  3.4 MHz of `BMP390_I2C_MAX_HZ` needs high speed mode on the host, which many microcontrollers (the ESP32-S3 among
+  them) do not have. Not validated on hardware yet.
 - SPI: mode 0 (the chip also accepts mode 3), up to 10 MHz, 4-wire. Not validated on hardware yet.
 
 ## What your application must provide

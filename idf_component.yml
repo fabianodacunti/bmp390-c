@@ -1,5 +1,5 @@
 # Manifest of the ESP-IDF component. The version is the same as BMP390_VERSION_STRING and as the tag of the repository.
-version: "0.1.0"
+version: "0.1.1"
 description: "Portable C99 driver for the Bosch BMP390 barometric pressure and temperature sensor, on I2C or SPI."
 url: "https://github.com/fabianodacunti/bmp390-c"
 license: "MIT"
