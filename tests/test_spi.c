@@ -109,7 +109,7 @@ static void test_bus_failure(void)
     interfaces = make_interfaces(&chip);
     CHECK(bmp390_init(&dev, &interfaces) == BMP390_OK);
 
-    chip.fail_after = chip.transactions + 2U; /* Start, status, data: fail the data. */
+    chip.fail_after = chip.transactions + 3U; /* Old data, start, status, data: fail the data. */
     CHECK(bmp390_read(&dev, &data, BMP390_TIMEOUT_DEFAULT) == BMP390_ERR_BUS);
     CHECK(data.temperature_c == 1.0f);
     CHECK(data.pressure_pa == 2.0f);
