@@ -119,6 +119,30 @@ static void test_timeout(void)
     CHECK(bmp390_has_valid_data(&dev));
 }
 
+/** @brief A result left from a measurement that ended after the timeout is not taken for the next one. */
+static void test_old_result_discarded(void)
+{
+    fake_chip_t chip = {0};
+    bmp390_t dev = {0};
+    bmp390_data_t data = {0};
+    bmp390_interfaces_t interfaces = {0};
+
+    fake_chip_init(&chip);
+    interfaces = fake_chip_base_interfaces(&chip);
+    CHECK(bmp390_init(&dev, &interfaces) == BMP390_OK);
+
+    /* The flags of an old measurement are still up, and the new one never ends. */
+    chip.regs[FAKE_REG_STATUS] |= FAKE_STATUS_READY;
+    chip.polls_before_ready = 1000U;
+    CHECK(bmp390_read(&dev, &data, 5U) == BMP390_ERR_TIMEOUT);
+
+    /* The old result cannot be read: bus error, and no measurement is started. */
+    chip.regs[FAKE_REG_CONTROL] = 0U;
+    chip.fail_after = chip.transactions;
+    CHECK(bmp390_read(&dev, &data, 5U) == BMP390_ERR_BUS);
+    CHECK(chip.regs[FAKE_REG_CONTROL] == 0U);
+}
+
 /** @brief The result is read only when both flags of the status are up: the pressure alone is not enough. */
 static void test_both_flags(void)
 {
@@ -292,6 +316,7 @@ int main(void)
     test_not_initialized();
     test_life_cycle();
     test_timeout();
+    test_old_result_discarded();
     test_read();
     test_both_flags();
     test_bus_errors();

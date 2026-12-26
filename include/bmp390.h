@@ -26,7 +26,8 @@
  *   - Writing then reading is one call with both lengths above zero (repeated start). The chip also accepts a stop
  *     between the address and the read (datasheet 5.2.2), so a platform without repeated start can do it in two steps.
  *   - The I2C address is inside the context (adapter side). Possible addresses: BMP390_I2C_ADDR_LOW and
- *     BMP390_I2C_ADDR_HIGH. Fastest clock: BMP390_I2C_MAX_HZ.
+ *     BMP390_I2C_ADDR_HIGH. Fastest clock: BMP390_I2C_MAX_HZ, which only counts in high speed mode; a host without
+ *     that mode uses up to 400 kHz (fast mode).
  * - SPI transfer function (spi_transfer, of type bmp390_transfer_fn):
  *   - It sends the tx bytes and then reads rx_length bytes, with the chip select active during the whole call.
  *   - The framing of the chip (read bit, dummy byte) is inside the library: the caller sees the I2C contract.
@@ -128,9 +129,9 @@ extern "C" {
 /** @brief Minor version of the library. */
 #define BMP390_VERSION_MINOR (1U)
 /** @brief Patch version of the library. */
-#define BMP390_VERSION_PATCH (0U)
+#define BMP390_VERSION_PATCH (1U)
 /** @brief Version of the library as text; no parentheses, so it can be joined to other strings. */
-#define BMP390_VERSION_STRING "0.1.0"
+#define BMP390_VERSION_STRING "0.1.1"
 
 /** @brief Value an injected bus function returns when every byte was transferred. */
 #define BMP390_BUS_OK (0)
@@ -147,7 +148,10 @@ extern "C" {
 #define BMP390_I2C_ADDR_LOW (0x76U)
 /** @brief Second possible I2C address, 7 bits: the SDO pin to the supply of the interface (datasheet 5.2). */
 #define BMP390_I2C_ADDR_HIGH (0x77U)
-/** @brief Fastest I2C clock the chip accepts, in Hz: high speed mode, 3.4 MHz (datasheet table 50). */
+/**
+ * @brief Fastest I2C clock the chip accepts, in Hz: 3.4 MHz (datasheet table 50), reached only in high speed mode, with
+ *        a host that runs the protocol of that mode. Without it, use up to 400 kHz (fast mode).
+ */
 #define BMP390_I2C_MAX_HZ (3400000U)
 
 /** @brief SPI mode the library needs, from 0 to 3: the chip accepts modes 0 and 3 (datasheet 5.3). */

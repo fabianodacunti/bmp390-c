@@ -520,8 +520,18 @@ static bmp390_status_t fetch_result(const bmp390_t *dev, bmp390_data_t *out, boo
  */
 static bmp390_status_t measure(const bmp390_t *dev, bmp390_data_t *out, uint32_t attempts)
 {
-    bmp390_status_t status = start_measurement(dev);
+    uint8_t old[BMP390_DATA_LENGTH] = {0};
 
+    /* A data ready flag is cleared only when its data registers are read (datasheet 4.3.4). A measurement that ended
+     * after a timeout, or whose read failed, would still be flagged and be taken for the new one: read it and throw
+     * it away first. */
+    bmp390_status_t status = read_regs(dev, BMP390_REG_DATA, old, sizeof(old));
+
+    if (status != BMP390_OK) {
+        return status;
+    }
+
+    status = start_measurement(dev);
     if (status != BMP390_OK) {
         return status;
     }

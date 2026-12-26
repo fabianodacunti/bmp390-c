@@ -44,6 +44,8 @@ extern "C" {
 #define FAKE_REG_STATUS (0x03U)
 /** @brief Bits of the status register set when the pressure and the temperature are ready. */
 #define FAKE_STATUS_READY (0x60U)
+/** @brief Bit of the status register set when the pressure alone is ready. */
+#define FAKE_STATUS_PRESSURE (0x20U)
 /** @brief Bit of the status register set when the temperature alone is ready. */
 #define FAKE_STATUS_TEMPERATURE (0x40U)
 /** @brief First register of the result. */

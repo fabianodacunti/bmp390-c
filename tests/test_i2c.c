@@ -106,8 +106,8 @@ static void test_bus_failure(void)
     interfaces = make_interfaces(&chip);
     CHECK(bmp390_init(&dev, &interfaces) == BMP390_OK);
 
-    /* A read makes three transactions (start, status, data). Fail the third, which is the data. */
-    chip.fail_after = chip.transactions + 2U;
+    /* A read makes four transactions (old data, start, status, data). Fail the fourth, which is the data. */
+    chip.fail_after = chip.transactions + 3U;
     CHECK(bmp390_read(&dev, &data, BMP390_TIMEOUT_DEFAULT) == BMP390_ERR_BUS);
     CHECK(data.temperature_c == 1.0f);
     CHECK(data.pressure_pa == 2.0f);

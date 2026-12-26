@@ -92,8 +92,7 @@ static int chip_access(fake_chip_t *chip, uint8_t reg, const uint8_t *data, size
 
         if (address == FAKE_REG_STATUS) {
             if (chip->pending_polls > 0U) {
-                --chip->pending_polls;
-                chip->regs[address] = (uint8_t)(chip->regs[address] & ~FAKE_STATUS_READY);
+                --chip->pending_polls; /* The flags stay as they are: only a read of the data clears them. */
             } else {
                 chip->regs[address] = (uint8_t)(chip->regs[address] | FAKE_STATUS_READY);
             }
@@ -102,6 +101,12 @@ static int chip_access(fake_chip_t *chip, uint8_t reg, const uint8_t *data, size
             }
         }
         rx[i] = chip->regs[address];
+        if (address >= FAKE_REG_DATA && address < FAKE_REG_DATA + 3U) {
+            chip->regs[FAKE_REG_STATUS] = (uint8_t)(chip->regs[FAKE_REG_STATUS] & ~FAKE_STATUS_PRESSURE);
+        }
+        if (address >= FAKE_REG_DATA + 3U && address < FAKE_REG_DATA + 6U) {
+            chip->regs[FAKE_REG_STATUS] = (uint8_t)(chip->regs[FAKE_REG_STATUS] & ~FAKE_STATUS_TEMPERATURE);
+        }
         if (address == FAKE_REG_EVENT) {
             chip->regs[address] = (uint8_t)(chip->regs[address] & ~FAKE_EVENT_POR); /* Cleared when read. */
         }
